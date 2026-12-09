@@ -116,14 +116,40 @@ function normalizeAiResult(raw: any): AIResult {
   };
 }
 
+function stripBase64Url(url?: string | null): string {
+  if (!url) return "";
+  return url.startsWith("data:") ? "" : url;
+}
+
+function sanitizeLiveRecord(rec: LiveRecord): LiveRecord {
+  const photos = Array.isArray(rec.photos)
+    ? rec.photos.map((p) => ({
+        ...p,
+        image_url: stripBase64Url(p.image_url),
+      }))
+    : undefined;
+  const fallbackImg = photos?.find((p) => p.image_url)?.image_url || "";
+  return {
+    ...rec,
+    area_images: {
+      bed: stripBase64Url(rec.area_images?.bed) || fallbackImg,
+      floor: stripBase64Url(rec.area_images?.floor) || fallbackImg,
+      shoes: stripBase64Url(rec.area_images?.shoes) || fallbackImg,
+      desk: stripBase64Url(rec.area_images?.desk) || fallbackImg,
+    },
+    ...(photos ? { photos } : {}),
+    ai_result: normalizeAiResult(rec.ai_result),
+  };
+}
+
 /**
  * Tải & hợp nhất dữ liệu nộp ảnh giữa LocalStorage của máy hiện tại và Cloudinary Cloud
  */
 async function syncLiveRecordsFromCloud(): Promise<Record<string, LiveRecord>> {
   const local = loadLiveRecords();
   for (const k of Object.keys(local)) {
-    if (local[k]?.ai_result) {
-      local[k].ai_result = normalizeAiResult(local[k].ai_result);
+    if (local[k]) {
+      local[k] = sanitizeLiveRecord(local[k]);
     }
   }
   try {
@@ -132,10 +158,7 @@ async function syncLiveRecordsFromCloud(): Promise<Record<string, LiveRecord>> {
       const merged: Record<string, LiveRecord> = {};
       for (const [k, rec] of Object.entries(remote)) {
         if (rec && rec.room_code) {
-          merged[k] = {
-            ...rec,
-            ai_result: normalizeAiResult(rec.ai_result),
-          };
+          merged[k] = sanitizeLiveRecord(rec);
         }
       }
       for (const [key, localRec] of Object.entries(local)) {
@@ -161,15 +184,18 @@ async function syncLiveRecordsFromCloud(): Promise<Record<string, LiveRecord>> {
 }
 
 async function saveLiveRecord(rec: LiveRecord) {
-  // 1. Ghi ngay lập tức vào localStorage (đồng bộ 0ms) để trang /student/history hiển thị đúng lượt vừa chấm mà không cần F5
+  const cleanRec = sanitizeLiveRecord(rec);
+  const key = `${cleanRec.week}_${cleanRec.room_code}`;
+
+  // 1. Ghi ngay lập tức vào localStorage (chỉ lưu URL sạch, không lưu base64)
   const localNow = loadLiveRecords();
-  localNow[`${rec.week}_${rec.room_code}`] = rec;
+  localNow[key] = cleanRec;
   writeLocalLiveRecords(localNow);
 
   // 2. Hợp nhất với dữ liệu các phòng khác trên Cloudinary và đẩy lên Cloud
   try {
     const current = await syncLiveRecordsFromCloud();
-    current[`${rec.week}_${rec.room_code}`] = rec;
+    current[key] = cleanRec;
     writeLocalLiveRecords(current);
     await pushCloudLiveRecords(current);
   } catch {
@@ -325,12 +351,58 @@ function buildMockPhotosForRoom(roomCode: string): SubmittedPhotoItem[] {
 // ---- SINH VIÊN: Lịch sử ----  GET /rooms/{room_code}/history
 export async function getRoomHistory(roomCode: string) {
   const cleanCode = roomCode.trim().toUpperCase();
-  const week = CURRENT_WEEK_STR;
   const allLive = await syncLiveRecordsFromCloud();
-  const live = allLive[`${week}_${cleanCode}`];
+
+  // Lấy toàn bộ các tuần đã nộp thật của phòng này trên Cloudinary / localStorage (Tuần 47, 48, 49, 50...)
+  const liveRecords = Object.entries(allLive)
+    .filter(([key, rec]) => {
+      const recRoom = rec?.room_code?.trim().toUpperCase();
+      return recRoom === cleanCode || key.toUpperCase().endsWith(`_${cleanCode}`);
+    })
+    .map(([, rec]) => rec)
+    .sort((a, b) => {
+      const wCmp = (b.week || "").localeCompare(a.week || "");
+      if (wCmp !== 0) return wCmp;
+      return new Date(b.submitted_at || 0).getTime() - new Date(a.submitted_at || 0).getTime();
+    });
+
+  const liveWeeks = new Set(liveRecords.map((r) => r.week));
+
+  const liveHistory: HistorySubmission[] = liveRecords.map((live) => {
+    const fallbackImg =
+      live.photos?.find((p) => p.image_url)?.image_url ||
+      live.area_images?.bed ||
+      mockAreaImages(cleanCode).bed;
+    const areaImages: Record<AreaKey, string> = {
+      bed: live.area_images?.bed || fallbackImg,
+      floor: live.area_images?.floor || fallbackImg,
+      shoes: live.area_images?.shoes || fallbackImg,
+      desk: live.area_images?.desk || fallbackImg,
+    };
+    const photos =
+      live.photos && live.photos.length > 0
+        ? live.photos.map((p) => ({
+            ...p,
+            image_url: p.image_url || fallbackImg,
+          }))
+        : undefined;
+    return {
+      submission_id: live.submission_id,
+      week: live.week,
+      submitted_at: live.submitted_at,
+      image_url: photos?.[0]?.image_url || areaImages.bed,
+      area_images: areaImages,
+      photos,
+      ai_result: live.ai_result,
+      status: live.ai_result.status,
+      score: live.ai_result.score,
+      is_overridden: live.is_overridden,
+      override_note: live.override_note,
+    };
+  });
 
   const baseHistory: HistorySubmission[] = mockHistory.data.history
-    .filter((h) => h.week !== week || !live)
+    .filter((h) => !liveWeeks.has(h.week))
     .map((h) => ({
       ...h,
       area_images: mockAreaImages(cleanCode),
@@ -338,24 +410,9 @@ export async function getRoomHistory(roomCode: string) {
       ai_result: buildMockAiResult(h.status || "Sạch", h.score),
     }));
 
-  const history: HistorySubmission[] = live
-    ? [
-      {
-        submission_id: live.submission_id,
-        week: live.week,
-        submitted_at: live.submitted_at,
-        image_url: live.photos?.[0]?.image_url || live.area_images.bed,
-        area_images: live.area_images,
-        photos: live.photos,
-        ai_result: live.ai_result,
-        status: live.ai_result.status,
-        score: live.ai_result.score,
-        is_overridden: live.is_overridden,
-        override_note: live.override_note,
-      },
-      ...baseHistory,
-    ]
-    : baseHistory;
+  const history: HistorySubmission[] = [...liveHistory, ...baseHistory].sort((a, b) =>
+    (b.week || "").localeCompare(a.week || "")
+  );
 
   return {
     success: true,
@@ -920,35 +977,50 @@ export async function submitCaptureSession(
       );
     }
 
-    const savedPhotos: SubmittedPhotoItem[] = await Promise.all(
-      orderedSlots.map(async (s) => ({
-        slot_code: s.slot_code,
-        slot_label: s.slot_label,
-        checklist_key: s.checklist_key,
-        image_url:
-          cloudUrls[s.slot_code] || (await fileToDataUrl(captures[s.slot_code].file)),
-      }))
-    );
+    const savedPhotos: SubmittedPhotoItem[] = orderedSlots.map((s) => ({
+      slot_code: s.slot_code,
+      slot_label: s.slot_label,
+      checklist_key: s.checklist_key,
+      image_url: cloudUrls[s.slot_code] || "",
+    }));
     const byCode = new Map(savedPhotos.map((p) => [p.slot_code, p.image_url]));
     const submittedAt = new Date().toISOString();
     const subId = `sub_${session.week}_${session.room_code}`;
 
-    void saveLiveRecord({
-      submission_id: subId,
-      room_code: session.room_code,
-      week: session.week,
-      submitted_at: submittedAt,
-      area_images: {
-        bed: byCode.get("B01") || savedPhotos[0]?.image_url || "",
-        floor: byCode.get("C02_FLOOR") || savedPhotos[1]?.image_url || "",
-        desk: byCode.get("C03_DESK") || savedPhotos[2]?.image_url || "",
-        shoes: byCode.get("C04_SHOES") || savedPhotos[3]?.image_url || "",
-      },
-      photos: savedPhotos,
-      ai_result: analysis.aiResult,
-      is_overridden: false,
-      override_note: null,
-    });
+    const buildRecord = (photosList: SubmittedPhotoItem[]): LiveRecord => {
+      const m = new Map(photosList.map((p) => [p.slot_code, p.image_url]));
+      return {
+        submission_id: subId,
+        room_code: session.room_code,
+        week: session.week,
+        submitted_at: submittedAt,
+        area_images: {
+          bed: m.get("B01") || photosList[0]?.image_url || "",
+          floor: m.get("C02_FLOOR") || photosList[1]?.image_url || "",
+          desk: m.get("C03_DESK") || photosList[2]?.image_url || "",
+          shoes: m.get("C04_SHOES") || photosList[3]?.image_url || "",
+        },
+        photos: photosList,
+        ai_result: analysis.aiResult,
+        is_overridden: false,
+        override_note: null,
+      };
+    };
+
+    const hasMissingCloudUrl = savedPhotos.some((p) => !p.image_url);
+    if (hasMissingCloudUrl) {
+      void cloudUploadPromise.then((finalUrls) => {
+        const finalPhotos: SubmittedPhotoItem[] = orderedSlots.map((s) => ({
+          slot_code: s.slot_code,
+          slot_label: s.slot_label,
+          checklist_key: s.checklist_key,
+          image_url: finalUrls[s.slot_code] || "",
+        }));
+        return saveLiveRecord(buildRecord(finalPhotos));
+      });
+    } else {
+      void saveLiveRecord(buildRecord(savedPhotos));
+    }
 
     return {
       success: true,
